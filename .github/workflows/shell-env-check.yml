@@ -15,12 +15,13 @@ jobs:
     timeout-minutes: 45
     env:
       ORCA_BACKGROUND_LAUNCH: '1'
+      ORCA_MAIN_SOURCEMAPS: '1'
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: 10
           persist-credentials: false
 
       - name: Verify architecture
@@ -96,12 +97,13 @@ jobs:
     timeout-minutes: 45
     env:
       ORCA_BACKGROUND_LAUNCH: '1'
+      ORCA_MAIN_SOURCEMAPS: '1'
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: 10
           persist-credentials: false
 
       - name: Install Node dependencies
@@ -140,12 +142,20 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $winPsProfile = powershell.exe -NoLogo -NoProfile -Command 'Write-Output $PROFILE'
-          $dir = Split-Path -Parent $winPsProfile
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item -LiteralPath '.github/shell-env-check/standin-profile.ps1' -Destination $winPsProfile -Force
-          powershell.exe -NoLogo -NoProfile -Command 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force'
-          Write-Host "Profile ready"
+          $profiles = @(
+            (powershell.exe -NoLogo -NoProfile -Command 'Write-Output $PROFILE'),
+            (pwsh.exe -NoLogo -NoProfile -Command 'Write-Output $PROFILE')
+          ) | Sort-Object -Unique
+          foreach ($p in $profiles) {
+            if ($p) {
+              $dir = Split-Path -Parent $p
+              New-Item -ItemType Directory -Force -Path $dir | Out-Null
+              Copy-Item -LiteralPath '.github/shell-env-check/standin-profile.ps1' -Destination $p -Force
+            }
+          }
+          powershell.exe -NoLogo -NoProfile -Command 'Set-ExecutionPolicy -Scope CurrentUser Bypass -Force'
+          pwsh.exe -NoLogo -NoProfile -Command 'Set-ExecutionPolicy -Scope CurrentUser Bypass -Force'
+          Write-Host "Profiles ready: $($profiles.Count)"
 
       - name: Build head desktop
         shell: bash

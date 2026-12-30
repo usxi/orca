@@ -230,9 +230,12 @@ class HarnessInstance {
     this.newProgBin = join(this.dir, 'new-prog-bin')
     this.extraPath = join(this.dir, 'extra-path')
     this.fnmRoot = join(this.dir, 'fnm-root')
-    this.shellLog = join(OUT_DIR, `${TAG}-${name}-shell.jsonl`)
-    this.agyLog = join(OUT_DIR, `${TAG}-${name}-agy.jsonl`)
-    this.appLog = join(OUT_DIR, `${TAG}-${name}-app.log`)
+    this.shellLog = join(this.dir, 'shell.jsonl')
+    this.agyLog = join(this.dir, 'agy.jsonl')
+    this.appLog = join(this.dir, 'app.log')
+    this.outShellLog = join(OUT_DIR, `${TAG}-${name}-shell.jsonl`)
+    this.outAgyLog = join(OUT_DIR, `${TAG}-${name}-agy.jsonl`)
+    this.outAppLog = join(OUT_DIR, `${TAG}-${name}-app.log`)
     this.shellDone = join(this.dir, 'shell.done')
     this.shellSeq = join(this.dir, 'shell.seq')
     this.shellCtrl = join(this.dir, isWin ? 'shell-ctrl.json' : 'shell-ctrl.sh')
@@ -300,9 +303,21 @@ class HarnessInstance {
   }
 
   writeToken(sub, gen) {
-    mkdirSync(dirname(this.tokenPath), { recursive: true, mode: 0o700 })
+    const dir = dirname(this.tokenPath)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
     writeFileSync(this.tokenPath, makeFakeCred(sub, gen), { mode: 0o600 })
-    if (!isWin) chmodSync(this.tokenPath, 0o600)
+    if (isWin) {
+      const user = process.env.USERNAME || 'runneradmin'
+      for (const p of [dir, this.tokenPath]) {
+        spawnSync(
+          'icacls.exe',
+          [p, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '/grant:r', '*S-1-5-32-544:(F)', '/grant:r', `${user}:(F)`],
+          { stdio: 'ignore' }
+        )
+      }
+    } else {
+      chmodSync(this.tokenPath, 0o600)
+    }
   }
 
   writeScenario(sc) {
@@ -382,11 +397,15 @@ class HarnessInstance {
 
     if (isWin) {
       for (const k of Object.keys(env)) if (/^path$/i.test(k)) delete env[k]
-      const dirs = ['Roaming', 'Local', 'tmp', 'config', 'cache', 'data', 'state', '.claude', '.codex', 'Documents\\WindowsPowerShell']
+      const dirs = ['Roaming', 'Local', 'tmp', 'config', 'cache', 'data', 'state', '.claude', '.codex', 'Documents\\WindowsPowerShell', 'Documents\\PowerShell']
       for (const d of dirs) mkdirSync(join(this.home, d), { recursive: true })
       copyFileSync(
         join(SCRIPT_DIR, 'standin-profile.ps1'),
         join(this.home, 'Documents', 'WindowsPowerShell', 'Microsoft.PowerShell_profile.ps1')
+      )
+      copyFileSync(
+        join(SCRIPT_DIR, 'standin-profile.ps1'),
+        join(this.home, 'Documents', 'PowerShell', 'Microsoft.PowerShell_profile.ps1')
       )
       Object.assign(env, {
         HOME: this.home,
@@ -678,6 +697,13 @@ class HarnessInstance {
           } catch {}
         }
       }
+    }
+    for (const [src, dst] of [
+      [this.shellLog, this.outShellLog],
+      [this.agyLog, this.outAgyLog],
+      [this.appLog, this.outAppLog]
+    ]) {
+      if (existsSync(src)) copyFileSync(src, dst)
     }
   }
 }
