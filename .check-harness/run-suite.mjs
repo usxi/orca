@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
   cpSync,
@@ -7,6 +7,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync
 } from 'node:fs'
@@ -201,7 +202,7 @@ function ensureDemoApp() {
     execFileSync('git', ['add', '.'], { cwd: DEMO_APP, stdio: 'ignore' })
     execFileSync('git', ['commit', '-m', 'init'], { cwd: DEMO_APP, stdio: 'ignore' })
   }
-  return DEMO_APP.replaceAll('\\', '/')
+  return realpathSync(DEMO_APP).replaceAll('\\', '/')
 }
 
 function buildCleanPath() {
@@ -411,7 +412,7 @@ async function waitForCdp(cdpUrl, timeoutMs = 90000) {
   throw new Error(`Timed out waiting for Electron CDP at ${cdpUrl}`)
 }
 
-async function stopElectron(handle, browser, page) {
+async function stopElectron(handle, browser, page, profileDir = null) {
   try {
     if (page) {
       await page.evaluate(() => window.close()).catch(() => {})
@@ -446,15 +447,43 @@ async function stopElectron(handle, browser, page) {
     }
     await sleep(800)
   }
+  if (profileDir) {
+    const daemonDir = join(profileDir, 'daemon')
+    if (existsSync(daemonDir)) {
+      for (const f of readdirSync(daemonDir)) {
+        if (!f.endsWith('.pid')) continue
+        try {
+          const raw = readFileSync(join(daemonDir, f), 'utf8').trim()
+          const m = raw.match(/\d+/)
+          if (m) {
+            const dpid = Number(m[0])
+            if (dpid > 1 && dpid !== process.pid) {
+              if (IS_WIN) {
+                spawnSync('taskkill.exe', ['/PID', String(dpid), '/T', '/F'], { stdio: 'ignore' })
+              } else {
+                try {
+                  process.kill(dpid, 'SIGTERM')
+                } catch {}
+              }
+            }
+          }
+        } catch {}
+      }
+    }
+  }
   await sleep(600)
 }
 
-async function rpc(page, method, params) {
+async function rpc(page, method, params, extra = {}) {
   const res = await page.evaluate(
-    async ({ method, params }) => {
-      return await window.api.runtime.call({ method, ...(params !== undefined ? { params } : {}) })
+    async ({ method, params, extra }) => {
+      return await window.api.runtime.call({
+        method,
+        ...(params !== undefined ? { params } : {}),
+        ...extra
+      })
     },
-    { method, params }
+    { method, params, extra }
   )
   if (res && typeof res === 'object' && 'ok' in res) {
     if (!res.ok) throw new Error(`RPC ${method} failed: ${JSON.stringify(res)}`)
@@ -616,14 +645,17 @@ function inspectLiveTerminalHost() {
   }
   if (IS_WIN) {
     const psCmd =
-      "Get-CimInstance Win32_Process -Filter \"Name='orca-terminal-host.exe'\" | ForEach-Object { $h = if ($_.ExecutablePath -and (Test-Path $_.ExecutablePath)) { (Get-FileHash $_.ExecutablePath -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }; [PSCustomObject]@{ pid=$_.ProcessId; ppid=$_.ParentProcessId; execPath=$_.ExecutablePath; cmd=$_.CommandLine; sha256=$h } } | ConvertTo-Json -Compress"
+      "Get-CimInstance Win32_Process -Filter \"Name='orca-terminal-host.exe'\" | ForEach-Object { [PSCustomObject]@{ pid=$_.ProcessId; ppid=$_.ParentProcessId; execPath=$_.ExecutablePath; cmd=$_.CommandLine } } | ConvertTo-Json -Compress"
     const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', psCmd], { encoding: 'utf8', timeout: 15000 })
     let parsed = []
     try {
       const raw = (r.stdout || '').trim()
       if (raw) {
         const j = JSON.parse(raw)
-        parsed = Array.isArray(j) ? j : [j]
+        parsed = (Array.isArray(j) ? j : [j]).map((entry) => ({
+          ...entry,
+          sha256: entry.execPath && existsSync(entry.execPath) ? sha256File(entry.execPath) : null
+        }))
       }
     } catch {}
     return { expectedSha256: TERM_HOST_SHA, expectedBin: TERM_HOST_BIN, live: parsed }
@@ -754,7 +786,7 @@ async function seedTemplate() {
     }
     await sleep(1000)
   } finally {
-    await stopElectron(app, browser, page)
+    await stopElectron(app, browser, page, TEMPLATE_PROFILE)
   }
 
   const seedDoneMs = Date.now()
@@ -833,7 +865,7 @@ async function openCaseEnv(caseId, scenario) {
     await dismissOverlays(page)
     return { caseDir, profileDir, eventsPath, startsPath, app, browser, page }
   } catch (err) {
-    await stopElectron(app, null, null)
+    await stopElectron(app, null, null, profileDir)
     throw err
   }
 }
@@ -905,7 +937,12 @@ async function runChatCase({ tag, name, ids, worktreeId, scenario, screenshotNam
 
     const beforeLimitIdx = readJsonl(eventsPath).length
     const beforeLimitStarts = readJsonl(startsPath).length
-    await rpc(page, 'agent.send', { id: sessionId, text: 'TRIGGER_LIMIT_A continue task' })
+    await rpc(
+      page,
+      'agent.send',
+      { id: sessionId, text: 'TRIGGER_LIMIT_A continue task' },
+      { orchestration: { contractVersion: 1, requestId: randomUUID() } }
+    )
 
     const refA = await waitForEvent(
       eventsPath,
@@ -1033,7 +1070,7 @@ async function runChatCase({ tag, name, ids, worktreeId, scenario, screenshotNam
     })
     return result
   } finally {
-    await stopElectron(app, browser, page)
+    await stopElectron(app, browser, page, profileDir)
   }
 }
 
@@ -1121,7 +1158,7 @@ async function runCase2aTerminal({ tag, ids, worktreeId }) {
     })
     return result
   } finally {
-    await stopElectron(app, browser, page)
+    await stopElectron(app, browser, page, profileDir)
   }
 }
 
@@ -1192,7 +1229,7 @@ async function runCase2bWorker({ tag, ids, worktreeId }) {
     })
     return result
   } finally {
-    await stopElectron(app, browser, page)
+    await stopElectron(app, browser, page, profileDir)
   }
 }
 
@@ -1553,9 +1590,7 @@ async function main() {
   summary.finishedAt = new Date().toISOString()
   writeFileSync(join(OUT_DIR, 'summary.json'), JSON.stringify(summary, null, 2))
   log('Suite complete. Errors:', Object.keys(summary.errors))
-  if (Object.keys(summary.errors).length > 0) {
-    process.exitCode = 1
-  }
+  process.exit(Object.keys(summary.errors).length > 0 ? 1 : 0)
 }
 
 main().catch((err) => {
