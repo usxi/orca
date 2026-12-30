@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   chmodSync,
@@ -58,6 +58,32 @@ function readCheckoutHead() {
 function sha256File(p) {
   if (!existsSync(p)) return null
   return createHash('sha256').update(readFileSync(p)).digest('hex')
+}
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value ?? null)
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  const entries = Object.entries(value)
+    .filter(([, entry]) => entry !== undefined)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+  return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(',')}}`
+}
+
+async function sendChatPrompt(inst, sessionId, text) {
+  const body = { kind: 'message', role: 'user', blocks: [{ type: 'text', text }] }
+  const payloadFingerprint = createHash('sha256')
+    .update(canonicalJson({ method: 'agentSession.send', sessionId, fields: { body } }))
+    .digest('hex')
+  const clientOperationId = `${Date.now()}-${randomUUID().replaceAll('-', '').toLowerCase()}`
+  return inst.rpc('agentSession.send', {
+    envelope: {
+      sessionId,
+      clientOperationId,
+      expectedRuntimeFence: null,
+      payloadFingerprint
+    },
+    body
+  })
 }
 
 function readJsonl(p) {
@@ -820,13 +846,13 @@ async function runChatTrial(inst, { label, shellMode = 'normal', triggerMode = '
     noShellWaitMs: 500
   })
 
-  // Send limit-triggering prompt in the SAME focused chat via desktop composer UI
-  await inst.page.keyboard.press('Escape').catch(() => {})
-  const box = inst.page.getByRole('textbox', { name: /Ask anything/i }).last()
-  await box.waitFor({ state: 'visible', timeout: 10000 })
-  await box.fill('TRIGGER_LIMIT_A', { timeout: 5000 })
-  await sleep(100)
-  await inst.page.getByRole('button', { name: 'Send', exact: true }).last().click({ force: true, timeout: 5000 })
+  // Send limit-triggering prompt in the SAME chat via agentSession.send RPC
+  const sendRes = await sendChatPrompt(inst, agentId, 'TRIGGER_LIMIT_A').catch((e) => ({
+    error: String(e?.message || e)
+  }))
+  if (sendRes?.error) {
+    throw new Error(`agentSession.send failed (${label}): ${sendRes.error}`)
+  }
   await sleep(60)
 
   let triggerDetail
@@ -1004,18 +1030,22 @@ async function runCase5() {
         ? beforeDetect.includes('antigravity')
         : false
 
-    // Confirm launching antigravity chat before install fails because agy is not in PATH.
+    // Confirm launching antigravity chat before install fails (or spawns no agy) because agy is not in PATH.
     let launchBeforeError = null
+    let launchBeforeOutcome = null
     try {
-      await inst.rpc('agent.launch', {
+      const res = await inst.rpc('agent.launch', {
         agent: 'antigravity',
         target: { kind: 'existing', worktree: inst.worktreeId },
         surface: 'chat',
         prompt: { text: 'Hello before install', delivery: 'submit' }
       })
+      launchBeforeOutcome = res?.outcome?.kind || 'ok'
     } catch (e) {
       launchBeforeError = String(e?.message || e).slice(0, 140)
     }
+    await sleep(600)
+    const agyStartsBefore = readJsonl(inst.agyLog).length
 
     // Install stand-in agy into a BRAND-NEW folder and add that folder to the shell's PATH (NO restart!)
     const installedExe = installStandinAgyInto(inst.newProgBin)
@@ -1052,15 +1082,17 @@ async function runCase5() {
 
     const result = {
       agyDetectedBefore,
-      launchBeforeFailed: Boolean(launchBeforeError),
+      launchBeforeFailed: Boolean(launchBeforeError) || agyStartsBefore === 0,
       launchBeforeError,
+      launchBeforeOutcome,
+      agyStartsBefore,
       installedExeBase: installedExe.split(/[\\/]/).slice(-2).join('/'),
       refreshFoundAgy: Array.isArray(refreshRes?.agents) ? refreshRes.agents.includes('antigravity') : null,
       launchedAfterId: launched?.outcome?.sessionId || launched?.outcome?.handle || launched?.id || null,
       promptHit: Boolean(promptHit.hit),
       startExeName: startHit?.exeName || null,
       foundFromNewDir,
-      passed: !agyDetectedBefore && Boolean(launchBeforeError) && Boolean(promptHit.hit) && foundFromNewDir
+      passed: !agyDetectedBefore && (Boolean(launchBeforeError) || agyStartsBefore === 0) && Boolean(promptHit.hit) && foundFromNewDir
     }
     record('case5', result)
     return result
@@ -1095,139 +1127,155 @@ async function main() {
 
       // Case 1: Chat limit with shell re-read during switch
       if (CASES_LIST.includes('1')) {
-        if (TAG === 'head') {
-          const trials = []
-          for (let i = 1; i <= 5; i++) {
-            trials.push(
-              await runChatTrial(inst, {
-                label: `case1-chat-${i}`,
+        try {
+          if (TAG === 'head') {
+            const trials = []
+            for (let i = 1; i <= 5; i++) {
+              trials.push(
+                await runChatTrial(inst, {
+                  label: `case1-chat-${i}`,
+                  shellMode: 'normal',
+                  triggerMode: 'menu',
+                  expectContinue: true,
+                  expectShell: !isWin
+                })
+              )
+            }
+            let winRecapture = null
+            if (isWin) {
+              winRecapture = await runChatTrial(inst, {
+                label: 'case1-win-explicit-recapture',
                 shellMode: 'normal',
-                triggerMode: 'menu',
+                triggerMode: 'refreshAgents',
                 expectContinue: true,
-                expectShell: !isWin
+                expectShell: true
               })
-            )
-          }
-          // On Windows, also prove explicit recapture with unchanged env inside switch succeeds (delta=0).
-          let winRecapture = null
-          if (isWin) {
-            winRecapture = await runChatTrial(inst, {
-              label: 'case1-win-explicit-recapture',
-              shellMode: 'normal',
-              triggerMode: 'refreshAgents',
-              expectContinue: true,
-              expectShell: true
-            })
-          }
-          results.case1 = { trials, winRecapture }
-        } else {
-          // Base: Mac >= 2 trials to show the fault; Windows 1 menu-open + 1 explicit-recapture to show base fault.
-          const trials = []
-          const count = isMac ? 2 : 1
-          for (let i = 1; i <= count; i++) {
-            trials.push(
-              await runChatTrial(inst, {
-                label: `base-case1-chat-${i}`,
+            }
+            results.case1 = { trials, winRecapture }
+          } else {
+            const trials = []
+            const count = isMac ? 2 : 1
+            for (let i = 1; i <= count; i++) {
+              trials.push(
+                await runChatTrial(inst, {
+                  label: `base-case1-chat-${i}`,
+                  shellMode: 'normal',
+                  triggerMode: 'menu',
+                  expectContinue: !isMac,
+                  expectShell: !isWin
+                })
+              )
+            }
+            let winRecaptureBase = null
+            if (isWin) {
+              winRecaptureBase = await runChatTrial(inst, {
+                label: 'base-case1-win-explicit-recapture',
                 shellMode: 'normal',
-                triggerMode: 'menu',
-                expectContinue: !isMac,
-                expectShell: !isWin
+                triggerMode: 'refreshAgents',
+                expectContinue: false,
+                expectShell: true
               })
-            )
+            }
+            results.case1 = { trials, winRecaptureBase }
           }
-          let winRecaptureBase = null
-          if (isWin) {
-            winRecaptureBase = await runChatTrial(inst, {
-              label: 'base-case1-win-explicit-recapture',
-              shellMode: 'normal',
-              triggerMode: 'refreshAgents',
-              expectContinue: false,
-              expectShell: true
-            })
-          }
-          results.case1 = { trials, winRecaptureBase }
+        } catch (err) {
+          results.case1 = { error: String(err?.message || err) }
+          record('case_error', { case: '1', error: results.case1.error })
         }
       }
 
       // Case 2: Terminal limit with shell re-read during switch
       if (CASES_LIST.includes('2')) {
-        if (TAG === 'head') {
-          const trials = []
-          for (let i = 1; i <= 3; i++) {
-            trials.push(
-              await runTerminalTrial(inst, {
-                label: `case2-term-${i}`,
-                triggerMode: 'menu',
-                expectShell: !isWin
-              })
-            )
+        try {
+          if (TAG === 'head') {
+            const trials = []
+            for (let i = 1; i <= 3; i++) {
+              trials.push(
+                await runTerminalTrial(inst, {
+                  label: `case2-term-${i}`,
+                  triggerMode: 'menu',
+                  expectShell: !isWin
+                })
+              )
+            }
+            results.case2 = { trials }
+          } else {
+            const controlNoRefresh = await runTerminalTrial(inst, {
+              label: 'base-case2-term-control',
+              triggerMode: 'none',
+              expectShell: false
+            })
+            const withMenu = await runTerminalTrial(inst, {
+              label: 'base-case2-term-menu',
+              triggerMode: 'menu',
+              expectShell: !isWin
+            })
+            results.case2 = { controlNoRefresh, withMenu }
           }
-          results.case2 = { trials }
-        } else {
-          const controlNoRefresh = await runTerminalTrial(inst, {
-            label: 'base-case2-term-control',
-            triggerMode: 'none',
-            expectShell: false
-          })
-          const withMenu = await runTerminalTrial(inst, {
-            label: 'base-case2-term-menu',
-            triggerMode: 'menu',
-            expectShell: !isWin
-          })
-          results.case2 = { controlNoRefresh, withMenu }
+        } catch (err) {
+          results.case2 = { error: String(err?.message || err) }
+          record('case_error', { case: '2', error: results.case2.error })
         }
       }
 
       // Case 3: Mac only - stand-in shell gives a new folder in PATH and FNM_MULTISHELL_PATH at each start, 3 times
       if (CASES_LIST.includes('3') && isMac && TAG === 'head') {
-        // Seed initial fnm capture so baseline has fnm-N
-        inst.writeShellCtrl({ mode: 'fnm', delayMs: 0 })
-        await inst.waitShellStale()
-        await inst.openAccountMenuTrigger()
-        await sleep(600)
-        const trials = []
-        for (let i = 1; i <= 3; i++) {
-          trials.push(
-            await runChatTrial(inst, {
-              label: `case3-fnm-${i}`,
-              shellMode: 'fnm',
-              triggerMode: 'menu',
-              expectContinue: true,
-              expectShell: true
-            })
-          )
+        try {
+          inst.writeShellCtrl({ mode: 'fnm', delayMs: 0 })
+          await inst.waitShellStale()
+          await inst.openAccountMenuTrigger()
+          await sleep(600)
+          const trials = []
+          for (let i = 1; i <= 3; i++) {
+            trials.push(
+              await runChatTrial(inst, {
+                label: `case3-fnm-${i}`,
+                shellMode: 'fnm',
+                triggerMode: 'menu',
+                expectContinue: true,
+                expectShell: true
+              })
+            )
+          }
+          inst.writeShellCtrl({ mode: 'normal', delayMs: 0 })
+          results.case3 = { trials }
+        } catch (err) {
+          results.case3 = { error: String(err?.message || err) }
+          record('case_error', { case: '3', error: results.case3.error })
         }
-        inst.writeShellCtrl({ mode: 'normal', delayMs: 0 })
-        results.case3 = { trials }
       }
 
       // Case 4: Real new entry in PATH during the switch -> stops, and next one works
       if (CASES_LIST.includes('4') && TAG === 'head') {
-        // Ensure baseline has normal PATH (no extra-path)
-        inst.writeShellCtrl({ mode: 'normal', delayMs: 0 })
-        await inst.waitShellStale()
-        if (isWin) {
-          await inst.rpc('preflight.refreshAgents', { userInitiated: true }).catch(() => {})
-        } else {
-          await inst.openAccountMenuTrigger()
-        }
-        await sleep(700)
+        try {
+          inst.writeShellCtrl({ mode: 'normal', delayMs: 0 })
+          await inst.waitShellStale()
+          if (isWin) {
+            await inst.rpc('preflight.refreshAgents', { userInitiated: true }).catch(() => {})
+          } else {
+            await inst.openAccountMenuTrigger()
+          }
+          await sleep(700)
 
-        const stopTrial = await runChatTrial(inst, {
-          label: 'case4-path-change-stops',
-          shellMode: 'extra-path',
-          triggerMode: isWin ? 'refreshAgents' : 'menu',
-          expectContinue: false,
-          expectShell: true
-        })
-        const nextTrial = await runChatTrial(inst, {
-          label: 'case4-next-works',
-          shellMode: 'extra-path',
-          triggerMode: isWin ? 'refreshAgents' : 'menu',
-          expectContinue: true,
-          expectShell: true
-        })
-        results.case4 = { stopTrial, nextTrial }
+          const stopTrial = await runChatTrial(inst, {
+            label: 'case4-path-change-stops',
+            shellMode: 'extra-path',
+            triggerMode: isWin ? 'refreshAgents' : 'menu',
+            expectContinue: false,
+            expectShell: true
+          })
+          const nextTrial = await runChatTrial(inst, {
+            label: 'case4-next-works',
+            shellMode: 'extra-path',
+            triggerMode: isWin ? 'refreshAgents' : 'menu',
+            expectContinue: true,
+            expectShell: true
+          })
+          results.case4 = { stopTrial, nextTrial }
+        } catch (err) {
+          results.case4 = { error: String(err?.message || err) }
+          record('case_error', { case: '4', error: results.case4.error })
+        }
       }
     } finally {
       await inst.stop()
@@ -1236,7 +1284,12 @@ async function main() {
 
   // Case 5: New program installed into a new PATH folder found by a new chat after refresh, without restart
   if (CASES_LIST.includes('5') && TAG === 'head') {
-    results.case5 = await runCase5()
+    try {
+      results.case5 = await runCase5()
+    } catch (err) {
+      results.case5 = { error: String(err?.message || err) }
+      record('case_error', { case: '5', error: results.case5.error })
+    }
   }
 
   record('done', results)
