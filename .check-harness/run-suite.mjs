@@ -493,7 +493,7 @@ async function rpc(page, method, params, extra = {}) {
 }
 
 async function dismissOverlays(page) {
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     const overlay = page.locator('[data-onboarding-overlay="true"]')
     if (await overlay.isVisible().catch(() => false)) {
       const skip = overlay.getByRole('button', { name: /Skip|Close|Dismiss|Later/i }).first()
@@ -501,17 +501,26 @@ async function dismissOverlays(page) {
       else await page.keyboard.press('Escape').catch(() => {})
       await sleep(200)
     }
-    for (const label of ['Skip tour', 'Stay in terminal', 'Keep Minimal', 'Not now', 'Got it', 'Dismiss notice', 'Dismiss']) {
+    const dialog = page.locator('[role="dialog"]').first()
+    if (await dialog.isVisible().catch(() => false)) {
+      const closeBtn = dialog.locator('button[aria-label*="Close" i], button:has(svg)').last()
+      if (await closeBtn.isVisible().catch(() => false)) {
+        await closeBtn.click({ force: true, timeout: 1200 }).catch(() => {})
+      }
+      await page.keyboard.press('Escape').catch(() => {})
+      await sleep(200)
+    }
+    for (const label of ['Skip tour', 'Stay in terminal', 'Keep Minimal', 'Not now', 'Got it', 'Opt out', 'Dismiss notice', 'Dismiss', 'Close']) {
       const btn = page.getByRole('button', { name: label, exact: true }).first()
       if (await btn.isVisible().catch(() => false)) {
-        await btn.click({ timeout: 1000 }).catch(() => {})
+        await btn.click({ force: true, timeout: 1000 }).catch(() => {})
         await sleep(120)
       }
     }
     const telRegion = page.locator('[aria-label="Telemetry notice"]')
     if (await telRegion.isVisible().catch(() => false)) {
       const b = telRegion.getByRole('button').last()
-      if (await b.isVisible().catch(() => false)) await b.click({ timeout: 1000 }).catch(() => {})
+      if (await b.isVisible().catch(() => false)) await b.click({ force: true, timeout: 1000 }).catch(() => {})
       await sleep(120)
     }
   }
@@ -582,30 +591,105 @@ function summarizeRateLimits(accountsSnap, ids) {
   }))
 }
 
-async function readOrcaChatRecords(page, sessionId) {
+function findFileRecursive(root, filename, depth = 4) {
+  if (depth < 0 || !existsSync(root)) return null
+  let entries
+  try {
+    entries = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  for (const e of entries) {
+    const p = join(root, e.name)
+    if (e.isFile() && e.name === filename) return p
+  }
+  for (const e of entries) {
+    if (e.isDirectory() && e.name !== 'Cache' && e.name !== 'Code Cache') {
+      const found = findFileRecursive(join(root, e.name), filename, depth - 1)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+function readJournalItemsFromDb(profileDir, sessionId) {
+  if (!profileDir || !sessionId) return []
+  const dbPath = findFileRecursive(profileDir, 'agent-session-domain.db')
+  if (!dbPath) return []
+  let db
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    const rows = db
+      .prepare('SELECT item_id, kind, message_role, payload_json FROM journal_items WHERE session_id = ? ORDER BY ordinal')
+      .all(sessionId)
+    return rows.map((r) => {
+      let payload = null
+      try {
+        payload = JSON.parse(r.payload_json)
+      } catch {}
+      return {
+        itemId: r.item_id,
+        kind: r.kind,
+        role: r.message_role,
+        text: typeof payload?.text === 'string' ? payload.text : typeof payload?.content === 'string' ? payload.content : null,
+        createdAt: typeof payload?.createdAt === 'number' ? payload.createdAt : typeof payload?.timestamp === 'number' ? payload.timestamp : null,
+        payloadPreview: r.payload_json ? r.payload_json.slice(0, 300) : ''
+      }
+    })
+  } catch {
+    return []
+  } finally {
+    try {
+      db?.close()
+    } catch {}
+  }
+}
+
+async function readOrcaChatRecords(page, sessionId, profileDir = null) {
   const readRes = await rpc(page, 'agent.read', { id: sessionId, limit: 50 }).catch((e) => ({ error: String(e) }))
+  const journalItems = readJournalItemsFromDb(profileDir, sessionId)
   const mainText = await page
     .evaluate(() => (document.querySelector('main') || document.body).innerText)
     .catch(() => '')
-  return { agentRead: readRes, mainText: mainText.slice(0, 3000) }
+  return { agentRead: readRes, journalItems, mainText: mainText.slice(0, 3000) }
 }
 
-async function waitForNoticeText(page, sessionId, needle, timeoutMs = 25000) {
+async function waitForNoticeText(page, sessionId, profileDir, needle, timeoutMs = 25000) {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
-    const rec = await readOrcaChatRecords(page, sessionId)
+    const rec = await readOrcaChatRecords(page, sessionId, profileDir)
     const entriesText = Array.isArray(rec.agentRead?.entries)
       ? rec.agentRead.entries.map((e) => e.text || '').join('\n')
       : ''
-    if (entriesText.includes(needle) || rec.mainText.includes(needle)) {
-      return { found: true, foundAtMs: Date.now(), records: rec }
+    const journalText = (rec.journalItems || [])
+      .map((i) => `${i.text || ''} ${i.payloadPreview || ''}`)
+      .join('\n')
+    if (entriesText.includes(needle) || journalText.includes(needle) || rec.mainText.includes(needle)) {
+      const matchedItem = (rec.journalItems || []).find(
+        (i) => (i.text && i.text.includes(needle)) || (i.payloadPreview && i.payloadPreview.includes(needle))
+      )
+      return {
+        found: true,
+        foundAtMs: matchedItem?.createdAt ?? Date.now(),
+        observedAtMs: Date.now(),
+        records: rec
+      }
     }
     await sleep(150)
   }
-  return { found: false, foundAtMs: null, records: await readOrcaChatRecords(page, sessionId) }
+  return { found: false, foundAtMs: null, observedAtMs: null, records: await readOrcaChatRecords(page, sessionId, profileDir) }
 }
 
-async function captureScreenshot(page, filename) {
+async function captureScreenshot(page, filename, focusText = null) {
+  await dismissOverlays(page)
+  if (focusText) {
+    const item = page.getByText(focusText, { exact: false }).first()
+    if (await item.isVisible().catch(() => false)) {
+      await item.click({ force: true, timeout: 2000 }).catch(() => {})
+      await sleep(500)
+    }
+  }
+  await dismissOverlays(page)
   const outPath = join(OUT_DIR, filename)
   const session = await page.context().newCDPSession(page)
   await session.send('Emulation.setDeviceMetricsOverride', {
@@ -620,16 +704,23 @@ async function captureScreenshot(page, filename) {
   return outPath
 }
 
-function inspectLiveTerminalHost() {
+function inspectLiveTerminalHost(profileDir = null) {
   if (IS_MAC) {
-    const pg = spawnSync('pgrep', ['-f', 'orca-terminal-host'], { encoding: 'utf8' })
-    const pids = (pg.stdout || '')
-      .trim()
-      .split(/\s+/)
-      .filter((s) => /^\d+$/.test(s))
-    const entries = pids.map((pid) => {
-      const ps = spawnSync('ps', ['-o', 'pid=,ppid=,comm=,args=', '-p', pid], { encoding: 'utf8' })
-      const lsof = spawnSync('lsof', ['-p', pid, '-Fn'], { encoding: 'utf8' })
+    const pidSet = new Set()
+    const pg = spawnSync('/usr/bin/pgrep', ['-f', 'orca-terminal-host'], { encoding: 'utf8' })
+    for (const s of (pg.stdout || '').trim().split(/\s+/)) {
+      if (/^\d+$/.test(s)) pidSet.add(s)
+    }
+    if (profileDir) {
+      const pidFile = join(profileDir, 'daemon', 'pty-host-v2.pid')
+      if (existsSync(pidFile)) {
+        const m = readFileSync(pidFile, 'utf8').match(/\d+/)
+        if (m) pidSet.add(m[0])
+      }
+    }
+    const entries = [...pidSet].map((pid) => {
+      const ps = spawnSync('/bin/ps', ['-o', 'pid=,ppid=,comm=,args=', '-p', pid], { encoding: 'utf8' })
+      const lsof = spawnSync('/usr/sbin/lsof', ['-p', pid, '-Fn'], { encoding: 'utf8' })
       const txtLine = (lsof.stdout || '')
         .split('\n')
         .find((l) => l.startsWith('n') && l.includes('orca-terminal-host'))
@@ -973,6 +1064,7 @@ async function runChatCase({ tag, name, ids, worktreeId, scenario, screenshotNam
       noticeInfo = await waitForNoticeText(
         page,
         sessionId,
+        profileDir,
         'All saved Antigravity accounts are out of usage',
         25000
       )
@@ -982,11 +1074,11 @@ async function runChatCase({ tag, name, ids, worktreeId, scenario, screenshotNam
     const afterState = await getSelectedLabel(page, ids)
     const afterReadings = summarizeRateLimits(await rpc(page, 'accounts.list', {}), ids)
     const sysCredAfter = readSystemCredSummary()
-    const orcaChat = await readOrcaChatRecords(page, sessionId)
+    const orcaChat = await readOrcaChatRecords(page, sessionId, profileDir)
 
     let screenshot = null
     if (screenshotName) {
-      screenshot = await captureScreenshot(page, screenshotName)
+      screenshot = await captureScreenshot(page, screenshotName, scenario.contextNeedle || 'Hello CTX')
     }
 
     let postSelectBCred = null
@@ -1033,6 +1125,7 @@ async function runChatCase({ tag, name, ids, worktreeId, scenario, screenshotNam
       continued,
       noticeFound: noticeInfo?.found ?? null,
       noticeElapsedMs: noticeInfo?.foundAtMs ? noticeInfo.foundAtMs - refusalMs : null,
+      noticeObservedElapsedMs: noticeInfo?.observedAtMs ? noticeInfo.observedAtMs - refusalMs : null,
       afterState,
       afterReadings,
       sysCredAfter,
@@ -1111,7 +1204,7 @@ async function runCase2aTerminal({ tag, ids, worktreeId }) {
     const convId = startA.hit.convId
     await sleep(1000)
 
-    const terminalHostProof = inspectLiveTerminalHost()
+    const terminalHostProof = inspectLiveTerminalHost(profileDir)
     const termHandle = launched.outcome?.handle || launched.handle
     const beforeLimitIdx = readJsonl(eventsPath).length
     await rpc(page, 'terminal.send', { terminal: termHandle, text: 'TRIGGER_LIMIT_A', enter: true })
