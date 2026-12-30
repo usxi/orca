@@ -308,13 +308,16 @@ class HarnessInstance {
     writeFileSync(this.tokenPath, makeFakeCred(sub, gen), { mode: 0o600 })
     if (isWin) {
       const user = process.env.USERNAME || 'runneradmin'
-      for (const p of [dir, this.tokenPath]) {
-        spawnSync(
-          'icacls.exe',
-          [p, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '/grant:r', '*S-1-5-32-544:(F)', '/grant:r', `${user}:(F)`],
-          { stdio: 'ignore' }
-        )
-      }
+      spawnSync(
+        'icacls.exe',
+        [dir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)(F)', '/grant:r', '*S-1-5-32-544:(OI)(CI)(F)', '/grant:r', `${user}:(OI)(CI)(F)`],
+        { stdio: 'ignore' }
+      )
+      spawnSync(
+        'icacls.exe',
+        [this.tokenPath, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '/grant:r', '*S-1-5-32-544:(F)', '/grant:r', `${user}:(F)`],
+        { stdio: 'ignore' }
+      )
     } else {
       chmodSync(this.tokenPath, 0o600)
     }
@@ -783,10 +786,11 @@ async function runChatTrial(inst, { label, shellMode = 'normal', triggerMode = '
     agent: 'antigravity',
     target: { kind: 'existing', worktree: inst.worktreeId },
     surface: 'chat',
+    presentation: 'focused',
     prompt: { text: `Hello CTX-SHELL-CHECK ${label}`, delivery: 'submit' },
     sessionOptions: { model: 'gemini-3.1-pro' }
   })
-  const agentId = launched?.outcome?.handle || launched?.outcome?.sessionId || launched?.id || launched?.sessionId
+  const agentId = launched?.outcome?.sessionId || launched?.outcome?.handle || launched?.id || launched?.sessionId
   if (!agentId) throw new Error(`agent.launch returned no id: ${JSON.stringify(launched)}`)
 
   const firstPrompt = await waitForLogEvent(
@@ -816,8 +820,13 @@ async function runChatTrial(inst, { label, shellMode = 'normal', triggerMode = '
     noShellWaitMs: 500
   })
 
-  // Send limit-triggering prompt in the SAME chat
-  const sendP = inst.rpc('agent.send', { id: agentId, text: 'TRIGGER_LIMIT_A' })
+  // Send limit-triggering prompt in the SAME focused chat via desktop composer UI
+  await inst.page.keyboard.press('Escape').catch(() => {})
+  const box = inst.page.getByRole('textbox', { name: /Ask anything/i }).last()
+  await box.waitFor({ state: 'visible', timeout: 10000 })
+  await box.fill('TRIGGER_LIMIT_A', { timeout: 5000 })
+  await sleep(100)
+  await inst.page.getByRole('button', { name: 'Send', exact: true }).last().click({ force: true, timeout: 5000 })
   await sleep(60)
 
   let triggerDetail
@@ -836,8 +845,6 @@ async function runChatTrial(inst, { label, shellMode = 'normal', triggerMode = '
   } else {
     triggerDetail = { none: true }
   }
-
-  await sendP.catch(() => {})
 
   // Wait for either continuation on B or settlement after refusal
   const contWait = await waitForLogEvent(
